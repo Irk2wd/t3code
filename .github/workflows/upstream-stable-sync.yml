@@ -1,0 +1,212 @@
+name: Sync upstream stable release
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: privacy-fork-stable-sync
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    if: github.repository == 'Irk2wd/t3code' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      sha: ${{ steps.release.outputs.sha }}
+      needed: ${{ steps.release.outputs.needed }}
+    steps:
+      # The upstream vendor snapshot contains an unregistered Git submodule.
+      # Fetch public sources without credentials or recursive submodule cleanup.
+      - &trusted-checkout
+        name: Fetch the fork's trusted sync scripts
+        run: |
+          set -euo pipefail
+          git init -q
+          git remote add origin https://github.com/Irk2wd/t3code.git
+          git config remote.origin.promisor true
+          git config remote.origin.partialclonefilter blob:none
+          git config submodule.recurse false
+          git fetch --no-tags --depth=1 --filter=blob:none origin "$GITHUB_SHA"
+          git sparse-checkout set --cone .github/scripts
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Exercise the fork's sync policy
+        run: python3 -B .github/scripts/test_upstream_sync.py -v
+      - name: Resolve the latest public stable tag to its commit
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api repos/pingdotgg/t3code/releases/latest | jq -er 'select(.draft == false and .prerelease == false) | .tag_name')
+          [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          sha=$(gh api "repos/pingdotgg/t3code/commits/$tag" --jq .sha)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          behind=$(gh api "repos/pingdotgg/t3code/compare/$sha...Irk2wd:main?per_page=1" --jq .behind_by)
+          [[ "$behind" =~ ^[0-9]+$ ]]
+          needed=false
+          if (( behind > 0 )); then needed=true; fi
+          printf 'tag=%s\nsha=%s\nneeded=%s\n' "$tag" "$sha" "$needed" >> "$GITHUB_OUTPUT"
+          printf 'Stable release %s at %s. New upstream commits: %s.\n' "$tag" "$sha" "$behind" >> "$GITHUB_STEP_SUMMARY"
+
+  propose:
+    needs: discover
+    if: needs.discover.outputs.needed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      number: ${{ steps.proposal.outputs.number }}
+      candidate: ${{ steps.proposal.outputs.candidate }}
+      eligible: ${{ steps.proposal.outputs.eligible }}
+    steps:
+      - *trusted-checkout
+      - name: Fetch the fork ancestry for a three-way merge
+        run: git fetch --unshallow --no-tags --filter=blob:none origin "$GITHUB_SHA"
+      - name: Prepare the candidate and open its review
+        id: proposal
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.discover.outputs.tag }}
+          RELEASE_SHA: ${{ needs.discover.outputs.sha }}
+        run: |
+          gh auth setup-git --hostname github.com
+          python3 -B .github/scripts/upstream_sync.py prepare
+
+  verify:
+    needs: [discover, propose]
+    if: >-
+      !cancelled() && needs.discover.result == 'success' &&
+      (needs.propose.outputs.eligible == 'true' ||
+       (github.event_name == 'workflow_dispatch' && needs.discover.outputs.needed == 'false'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      proof: ${{ steps.source.outputs.sha }}
+      review: ${{ steps.source.outputs.reason }}
+    env:
+      DO_NOT_TRACK: "1"
+    steps:
+      - name: Fetch the exact application revision to test
+        env:
+          REVISION: ${{ needs.propose.outputs.candidate || github.sha }}
+        run: |
+          set -euo pipefail
+          git init -q
+          git remote add origin https://github.com/Irk2wd/t3code.git
+          git config remote.origin.promisor true
+          git config remote.origin.partialclonefilter blob:none
+          git config submodule.recurse false
+          git fetch --no-tags --depth=2 --filter=blob:none origin "$REVISION"
+          git sparse-checkout set --no-cone '/*' '!/.repos/'
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$REVISION"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version-file: package.json
+          package-manager-cache: false
+      - name: Install the fork's pinned toolchain and dependencies
+        run: |
+          prefix="$RUNNER_TEMP/privacy-sync-pnpm"
+          npm install --global --prefix "$prefix" --ignore-scripts --no-audit --no-fund "$(node -p 'require("./package.json").packageManager')"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+          export PATH="$prefix/bin:$PATH"
+          pnpm install --frozen-lockfile --ignore-scripts
+      - name: Exercise the source analysis against local and sending features
+        run: node --test .github/scripts/test_local_feature_review.cjs
+      - name: Trace candidate features to local UI outputs
+        id: source
+        env:
+          REVISION: ${{ needs.propose.outputs.candidate || github.sha }}
+        run: node .github/scripts/local_feature_review.cjs "$GITHUB_SHA" "$REVISION"
+      - name: Install Chromium for the server's browser integration tests
+        run: node apps/server/node_modules/playwright-core/cli.js install --with-deps --only-shell chromium
+      - name: Check the candidate against its fork base
+        if: needs.propose.outputs.eligible == 'true'
+        run: pnpm exec vp run check:changed "$GITHUB_SHA" --concurrency 3
+      - name: Run each changed feature test
+        if: steps.source.outputs.tests != '[]'
+        env:
+          FEATURE_TESTS: ${{ steps.source.outputs.tests }}
+        run: |
+          node <<'JS'
+          const { spawnSync } = require("node:child_process");
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const files = JSON.parse(process.env.FEATURE_TESTS);
+          const report = path.join(process.env.RUNNER_TEMP, "local-feature-tests.json");
+          const result = spawnSync("pnpm", ["exec", "vp", "test", "run", "--maxWorkers", "3", "--reporter=default",
+            "--reporter=json", "--outputFile.json=" + report, ...files], { stdio: "inherit" });
+          if (result.status !== 0) process.exit(result.status ?? 1);
+          const runs = JSON.parse(fs.readFileSync(report, "utf8")).testResults;
+          for (const file of files) {
+            const run = runs.find((entry) => path.resolve(entry.name) === path.resolve(file));
+            if (!run?.assertionResults.length || run.assertionResults.some((test) => test.status !== "passed")) {
+              throw new Error("Feature assertions did not all execute successfully in " + file);
+            }
+          }
+          JS
+      - name: Exercise permitted and blocked application traffic
+        run: |
+          pnpm exec vp test run --maxWorkers 3 \
+            packages/shared/src/networkAccess.test.ts \
+            packages/shared/src/nodeNetworkAccess.test.ts \
+            packages/shared/src/relayClient.test.ts \
+            packages/client-runtime/src/state/threadFeedback.test.ts \
+            apps/server/src/ws.test.ts \
+            apps/server/src/telemetry/AnalyticsService.test.ts \
+            apps/server/src/telemetry/ProviderUsageAnalytics.test.ts \
+            apps/server/src/cloud/CloudLink.lifecycle.test.ts \
+            apps/server/src/cloud/selfUpdate.test.ts \
+            apps/server/src/cli/update.test.ts \
+            apps/server/src/preview/ServerBrowserContexts.test.ts \
+            apps/server/src/serverRuntimeStartup.autoPull.test.ts \
+            apps/server/src/provider/ModelManifest.test.ts \
+            apps/desktop/src/app/CodexAuthCallback.test.ts \
+            apps/desktop/src/telemetry/DesktopTelemetryPublisher.test.ts \
+            apps/desktop/src/updates/DesktopUpdates.test.ts \
+            apps/mobile/src/features/agent-awareness/remoteRegistration.test.ts \
+            apps/mobile/src/features/diagnostics/crash-log-model.test.ts
+          pnpm exec vp test run apps/server/src/provider/ProviderRegistry.test.ts \
+            -t 'uses the app-server account and model list for provider status'
+      - name: Install the Linux desktop build headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libsecret-1-dev pkg-config build-essential
+      - name: Build the desktop app and local server
+        run: pnpm exec vp run build:desktop
+
+  finish:
+    needs: [discover, propose, verify]
+    if: always() && needs.propose.result == 'success' && needs.propose.outputs.eligible == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: read
+      statuses: read
+    steps:
+      - *trusted-checkout
+      - name: Publish the tested commit or leave the PR for review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.discover.outputs.tag }}
+          RELEASE_SHA: ${{ needs.discover.outputs.sha }}
+          PR_NUMBER: ${{ needs.propose.outputs.number }}
+          CANDIDATE: ${{ needs.propose.outputs.candidate }}
+          TEST_RESULT: ${{ needs.verify.result }}
+          PROOF_SHA: ${{ needs.verify.outputs.proof }}
+          SOURCE_REVIEW: ${{ needs.verify.outputs.review }}
+        run: |
+          gh auth setup-git --hostname github.com
+          python3 -B .github/scripts/upstream_sync.py finish
